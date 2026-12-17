@@ -21,8 +21,12 @@ private:
 	static int ParseArguments(int argc, char *argv[]);
 	static int QuickGameBoot(const char *gameID);
 	int AutobootDisc();
+	static void LogStep(const char *step);
+	static void WriteStepLog();
 
 	bool drawCancel;
+	//! Set when a game ID was passed: skip the GUI extras and boot the game fast
+	static bool fastBoot;
 
 	GuiImageData *GXImageData;
 	GuiImage *background;

@@ -22,6 +22,7 @@
 #include "usbloader/MountGamePartition.h"
 #include "usbloader/GameBooter.hpp"
 #include "usbloader/GameList.h"
+#include "GameCube/GCGames.h"
 #include "usbloader/wdvd.h"
 #include "utils/tools.h"
 #include "sys.h"
@@ -29,6 +30,33 @@
 #include "settings/meta.h"
 
 extern bool isWiiVC; // in sys.cpp
+
+bool StartUpProcess::fastBoot = false;
+
+//! Fast boot timing log: started at static init, so it covers all of startup.
+//! Written to <config path>fastboot.txt just before the game boots.
+static Timer startupTimer;
+static char stepLog[2048];
+static int stepLogLen = 0;
+
+void StartUpProcess::LogStep(const char *step)
+{
+	if (stepLogLen < (int)sizeof(stepLog))
+		stepLogLen += snprintf(stepLog + stepLogLen, sizeof(stepLog) - stepLogLen, "%6u ms  %s", startupTimer.elapsed_millisecs(), step);
+	gprintf("[%u ms] %s", startupTimer.elapsed_millisecs(), step);
+}
+
+void StartUpProcess::WriteStepLog()
+{
+	char path[300];
+	snprintf(path, sizeof(path), "%sfastboot.txt", Settings.ConfigPath);
+	FILE *f = fopen(path, "w");
+	if (f)
+	{
+		fwrite(stepLog, 1, strlen(stepLog), f);
+		fclose(f);
+	}
+}
 
 StartUpProcess::StartUpProcess()
 {
@@ -180,7 +208,14 @@ void StartUpProcess::SetTextf(const char *format, ...)
 	char *tmp = NULL;
 	va_list va;
 	va_start(va, format);
-	if ((vasprintf(&tmp, format, va) >= 0) && tmp)
+	if ((vasprintf(&tmp, format, va) >= 0) && tmp && fastBoot)
+	{
+		//! No fade: each fade pair costs about 14 frames
+		LogStep(tmp);
+		messageTxt->SetText(tmp);
+		Draw();
+	}
+	else if (tmp)
 	{
 		TextFade(-40);
 		gprintf(tmp);
@@ -268,6 +303,9 @@ int StartUpProcess::Run(int argc, char *argv[])
 		isBadBoot = true;
 
 	int quickGameBoot = ParseArguments(argc, argv);
+	fastBoot = quickGameBoot != -1;
+	if (fastBoot)
+		LogStep("Fast boot\n");
 
 	StartUpProcess Process;
 
@@ -343,7 +381,10 @@ int StartUpProcess::Execute(bool quickGameBoot, bool isBadBoot)
 
 	// Do not mount USB if not needed. USB is not available with Wii U WiiVC injected channel
 	bool USBSuccess = false;
-	if (!isWiiVC && !Settings.SDMode)
+	// Fast boot with the config on SD: set USB up once, after the reload to the
+	// loader cIOS below, rather than before and again after it
+	bool deferUSB = fastBoot && strncmp(Settings.ConfigPath, "sd", 2) == 0;
+	if (!isWiiVC && !Settings.SDMode && !deferUSB)
 	{
 		SetTextf("Initializing USB devices\n");
 		if (USBSpinUp())
@@ -372,7 +413,8 @@ int StartUpProcess::Execute(bool quickGameBoot, bool isBadBoot)
 	{
 		Settings.LoaderMode = MODE_WIIGAMES | MODE_GCGAMES | MODE_EMUCHANNELS;
 		Settings.GameDisplayType = DISP_CUSTOM;
-		Settings.CacheTitles = OFF;
+		// Keep the user's CacheTitles: reading the header cache saves scanning every
+		// game. QuickGameBoot rescans if the game isn't in the cache.
 		Settings.AutobootDiscs = OFF;
 		Settings.skipSaving = true;
 	}
@@ -381,7 +423,8 @@ int StartUpProcess::Execute(bool quickGameBoot, bool isBadBoot)
 	if (Settings.LoaderIOS != IOS_GetVersion() && !isWiiVC)
 	{
 		// Shutdown pads, but wait for up to 2 seconds so that Wiimotes reconnect correctly
-		for (int i = 0; i < 20; i++)
+		// (fast boot never shows the menu, so it doesn't wait for them)
+		for (int i = 0; i < 20 && !fastBoot; i++)
 		{
 			if (WPAD_GetStatus() == WPAD_STATE_ENABLED)
 				break;
@@ -411,6 +454,13 @@ int StartUpProcess::Execute(bool quickGameBoot, bool isBadBoot)
 			if (USBSpinUp())
 				DeviceHandler::Instance()->MountAllUSB(false);
 		}
+	}
+
+	if (deferUSB && !isWiiVC && !Settings.SDMode)
+	{
+		SetTextf("Initializing USB devices\n");
+		if (USBSpinUp())
+			DeviceHandler::Instance()->MountAllUSB(false);
 	}
 
 	if (!isWiiVC)
@@ -502,9 +552,10 @@ int StartUpProcess::Execute(bool quickGameBoot, bool isBadBoot)
 int StartUpProcess::FinalizeExecute()
 {
 	SetTextf("Loading resources\n");
+	// Fast boot only needs the System Menu resources for the Wii U 4:3 database (GameBooter)
 	// Do not allow banner grid mode without AHBPROT
 	// this function does nothing if it was already initiated before
-	if (!SystemMenuResources::Instance()->IsLoaded() && !SystemMenuResources::Instance()->Init() && Settings.gameDisplay == BANNERGRID_MODE)
+	if ((!fastBoot || isWiiU()) && !SystemMenuResources::Instance()->IsLoaded() && !SystemMenuResources::Instance()->Init() && Settings.gameDisplay == BANNERGRID_MODE)
 	{
 		Settings.gameDisplay = LIST_MODE;
 		Settings.GameWindowMode = GAMEWINDOW_DISC;
@@ -520,6 +571,8 @@ int StartUpProcess::FinalizeExecute()
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 	setlocale(LC_MESSAGES, "en_US.UTF-8");
 	AdjustOverscan(Settings.AdjustOverscanX, Settings.AdjustOverscanY);
+	if (fastBoot)
+		LogStep("Startup done\n");
 
 	return 0;
 }
@@ -538,20 +591,52 @@ void StartUpProcess::Draw()
 
 int StartUpProcess::QuickGameBoot(const char *gameID)
 {
+	//! Only list the games the ID can belong to (GameCube IDs start with G, D or P,
+	//! Wii disc IDs with R or S), so a Wii launch doesn't scan the GameCube games
+	//! and vice versa. If the ID isn't found that way, rescan everything without
+	//! the header cache (a stale cache misses newly added games).
+	short fullMode = Settings.LoaderMode;
+	if (strchr("GDPgdp", gameID[0]))
+		Settings.LoaderMode = MODE_GCGAMES;
+	else if (strchr("RSrs", gameID[0]))
+		Settings.LoaderMode = MODE_WIIGAMES;
+
+	LogStep("Mounting game partition\n");
 	MountGamePartition(false);
+	LogStep("Game list loaded\n");
 
 	struct discHdr *header = NULL;
-	for (int i = 0; i < gameList.size(); ++i)
+	for (int pass = 0; pass < 2 && !header; ++pass)
 	{
-		if (strncasecmp((char *)gameList[i]->id, gameID, 6) == 0)
-			header = gameList[i];
+		if (pass == 1)
+		{
+			Settings.LoaderMode = fullMode;
+			if (Settings.LoaderMode & MODE_WIIGAMES)
+				gameList.ReadGameList(false);
+			if (Settings.LoaderMode & MODE_GCGAMES)
+				GCGames::Instance()->LoadAllGames(false);
+			gameList.LoadUnfiltered();
+			LogStep("Full game list loaded\n");
+		}
+		for (int i = 0; i < gameList.size(); ++i)
+		{
+			if (strncasecmp((char *)gameList[i]->id, gameID, 6) == 0)
+				header = gameList[i];
+		}
 	}
 
 	if (!header)
+	{
+		LogStep("Game not found\n");
+		WriteStepLog();
 		return -1;
+	}
 
 	GameStatistics.SetPlayCount(header->id, GameStatistics.GetPlayCount(header->id) + 1);
 	GameStatistics.Save();
+
+	LogStep("Booting game\n");
+	WriteStepLog();
 
 	return GameBooter::BootGame(header);
 }
